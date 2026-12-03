@@ -1,9 +1,11 @@
 import os
-import re
+import posixpath
 import sys
 import threading
 import zipfile
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import unquote
 
 import api
 import config
@@ -15,6 +17,7 @@ import speech
 import textInfos
 import ui
 import wx
+from logHandler import log
 
 addonDir = os.path.dirname(os.path.dirname(__file__))
 vendorDir = os.path.join(addonDir, "vendor")
@@ -46,9 +49,134 @@ COMMAND_LAYER_GESTURES = {
 	"kb:ctrl+s": "settings",
 	"kb:escape": "cancel",
 }
-GROQ_API_KEY_PATH = r"D:\c\Projects\python\API_keies\groq.txt"
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "openai/gpt-oss-20b"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_DEFAULT_MODEL = "gemini-3.8-flash"
+GEMINI_RETIRED_MODELS = {
+	"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.0-flash-lite",
+	"gemini-1.5-flash", "gemini-1.5-pro", "gemini-3.5-flash", "gemini-3.7-flash",
+}
+AI_CHUNK_SIZE = 12000
+AI_SERVICES = ["Groq", "Gemini"]
+TRANSLATE_CHUNK_SIZE = 1500
+MAX_DOCUMENT_FILE_BYTES = 50 * 1024 * 1024
+MAX_UNPACKED_BYTES = 100 * 1024 * 1024
+MAX_DOCUMENT_CHARS = 3_000_000
+MAX_ZIP_ENTRIES = 5000
+SCANNED_PDF_MESSAGE = (
+	"This PDF has no readable text. It is probably a scanned image. QuickSense cannot read scanned PDFs yet. "
+	"Run text recognition (OCR) on it first, then try again."
+)
+
+
+class DocumentError(Exception):
+	"""A problem with a document that can be spoken to the user as is."""
+
+
+def splitTextIntoChunks(text, size=TRANSLATE_CHUNK_SIZE):
+	"""Split text into pieces of at most size characters, preferring line then space boundaries."""
+	chunks = []
+	while len(text) > size:
+		cut = text.rfind("\n", 0, size)
+		if cut < size // 2:
+			cut = text.rfind(" ", 0, size)
+		cut = cut + 1 if cut >= size // 2 else size
+		chunks.append(text[:cut])
+		text = text[cut:]
+	if text:
+		chunks.append(text)
+	return chunks
+
+
+def parseXmlSafely(data):
+	"""Parse XML but refuse documents that declare entities (entity expansion attacks)."""
+	if b"<!ENTITY" in data:
+		raise DocumentError("This document uses a feature QuickSense does not allow for safety.")
+	return xml.etree.ElementTree.fromstring(data)
+
+
+def readZipMember(archive, name):
+	info = archive.getinfo(name)
+	if info.file_size > MAX_UNPACKED_BYTES // 4:
+		raise DocumentError("This document is too large to read safely.")
+	return archive.read(name)
+
+
+def openSafeZip(path):
+	if os.path.getsize(path) > MAX_DOCUMENT_FILE_BYTES:
+		raise DocumentError("This file is too large. QuickSense reads files up to 50 megabytes.")
+	archive = zipfile.ZipFile(path)
+	infos = archive.infolist()
+	if len(infos) > MAX_ZIP_ENTRIES or sum(info.file_size for info in infos) > MAX_UNPACKED_BYTES:
+		archive.close()
+		raise DocumentError("This document is too large to read safely.")
+	return archive
+
+
+class _HtmlTextExtractor(HTMLParser):
+	BLOCK_TAGS = {"p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "blockquote"}
+
+	def __init__(self):
+		super().__init__(convert_charrefs=True)
+		self.parts = []
+		self._skip = 0
+
+	def handle_starttag(self, tag, attrs):
+		if tag in ("script", "style"):
+			self._skip += 1
+		elif tag in self.BLOCK_TAGS:
+			self.parts.append("\n")
+
+	def handle_endtag(self, tag):
+		if tag in ("script", "style") and self._skip:
+			self._skip -= 1
+		elif tag in self.BLOCK_TAGS:
+			self.parts.append("\n")
+
+	def handle_data(self, data):
+		if not self._skip:
+			self.parts.append(data)
+
+
+def htmlToText(data):
+	extractor = _HtmlTextExtractor()
+	extractor.feed(data.decode("utf-8", errors="replace"))
+	extractor.close()
+	return "".join(extractor.parts)
+
+
+def epubReadingOrder(archive):
+	"""Return the HTML file names of an EPUB in the book's own reading order."""
+	names = set(archive.namelist())
+	try:
+		container = parseXmlSafely(readZipMember(archive, "META-INF/container.xml"))
+		opfPath = next(
+			node.get("full-path") for node in container.iter() if node.tag.endswith("rootfile")
+		)
+		opf = parseXmlSafely(readZipMember(archive, opfPath))
+		baseDir = posixpath.dirname(opfPath)
+		manifest = {
+			node.get("id"): node.get("href")
+			for node in opf.iter()
+			if node.tag.endswith("}item") or node.tag == "item"
+		}
+		order = []
+		for node in opf.iter():
+			if node.tag.endswith("itemref"):
+				href = manifest.get(node.get("idref"))
+				if not href:
+					continue
+				fullName = posixpath.normpath(posixpath.join(baseDir, unquote(href.split("#")[0])))
+				if fullName in names and fullName not in order:
+					order.append(fullName)
+		if order:
+			return order
+	except (KeyError, StopIteration, xml.etree.ElementTree.ParseError):
+		pass
+	return sorted(
+		name for name in names if name.lower().endswith((".xhtml", ".html", ".htm"))
+	)
 
 
 def _updateShortcut(oldGesture, newGesture, scriptName):
@@ -159,14 +287,50 @@ class QuickSenseSettingsPanel(gui.settingsDialogs.SettingsPanel):
 		)
 		shortcutsPage.SetSizer(shortcutsSizer)
 
+		modelsPage, modelsHelper, modelsSizer = self._createTab("Models and API")
+		modelsHelper.addItem(
+			wx.StaticText(
+				modelsPage,
+				label=(
+					"Choose the AI service for summaries and document questions, and enter your own API key. "
+					"Keys are saved in your NVDA settings on this computer."
+				),
+			)
+		)
+		settings = config.conf["QuickSense"]
+		self.aiServiceChoice = modelsHelper.addLabeledControl("Choose AI service:", wx.Choice, choices=AI_SERVICES)
+		self.aiServiceChoice.SetSelection(1 if settings["aiService"] == "gemini" else 0)
+		self.groqPanel = wx.Panel(modelsPage)
+		groqSizer = wx.BoxSizer(wx.VERTICAL)
+		groqHelper = gui.guiHelper.BoxSizerHelper(self.groqPanel, sizer=groqSizer)
+		self.groqKeyEdit = groqHelper.addLabeledControl("Groq API key:", wx.TextCtrl)
+		self.groqKeyEdit.SetValue(settings["groqApiKey"])
+		self.groqModelEdit = groqHelper.addLabeledControl("Groq model:", wx.TextCtrl)
+		self.groqModelEdit.SetValue(settings["groqModel"])
+		self.groqPanel.SetSizer(groqSizer)
+		modelsHelper.addItem(self.groqPanel)
+		self.geminiPanel = wx.Panel(modelsPage)
+		geminiSizer = wx.BoxSizer(wx.VERTICAL)
+		geminiHelper = gui.guiHelper.BoxSizerHelper(self.geminiPanel, sizer=geminiSizer)
+		self.geminiKeyEdit = geminiHelper.addLabeledControl("Gemini API key:", wx.TextCtrl)
+		self.geminiKeyEdit.SetValue(settings["geminiApiKey"])
+		self.geminiModelEdit = geminiHelper.addLabeledControl("Gemini model:", wx.TextCtrl)
+		self.geminiModelEdit.SetValue(settings["geminiModel"])
+		self.geminiPanel.SetSizer(geminiSizer)
+		modelsHelper.addItem(self.geminiPanel)
+		self.modelsPage = modelsPage
+		self.aiServiceChoice.Bind(wx.EVT_CHOICE, self._onAiServiceChanged)
+		modelsPage.SetSizer(modelsSizer)
+		self._updateAiServicePanels()
+
 		privacyPage, privacyHelper, privacySizer = self._createTab("Privacy")
 		privacyNotice = privacyHelper.addItem(
 			wx.StaticText(
 				privacyPage,
 				label=(
 					"QuickSense sends the chosen text to Google Translate when you request a translation. "
-					"It sends text to Groq when you request a summary or document answer. Do not send text you are not "
-					"comfortable sharing with those services."
+					"It sends text to Groq or Gemini, whichever you choose, when you request a summary or document answer. "
+					"Do not send text you are not comfortable sharing with those services."
 				),
 			)
 		)
@@ -176,12 +340,22 @@ class QuickSenseSettingsPanel(gui.settingsDialogs.SettingsPanel):
 		)
 		self.allowRequests.SetValue(config.conf["QuickSense"]["allowTranslationRequests"])
 		self.allowSummarizationRequests = privacyHelper.addItem(
-			wx.CheckBox(privacyPage, label="Allow sending text to Groq for summaries and document questions")
+			wx.CheckBox(privacyPage, label="Allow sending text to Groq or Gemini for summaries and document questions")
 		)
 		self.allowSummarizationRequests.SetValue(config.conf["QuickSense"]["allowSummarizationRequests"])
 		privacyPage.SetSizer(privacySizer)
 
 		settingsSizer.Add(self.notebook, proportion=1, flag=wx.EXPAND)
+
+	def _onAiServiceChanged(self, event):
+		self._updateAiServicePanels()
+		event.Skip()
+
+	def _updateAiServicePanels(self):
+		isGemini = self.aiServiceChoice.GetSelection() == 1
+		self.groqPanel.Show(not isGemini)
+		self.geminiPanel.Show(isGemini)
+		self.modelsPage.Layout()
 
 	def _createTab(self, title):
 		page = wx.Panel(self.notebook)
@@ -193,6 +367,18 @@ class QuickSenseSettingsPanel(gui.settingsDialogs.SettingsPanel):
 	def onSave(self):
 		textValues = ["line", "selection", "story"]
 		settings = config.conf["QuickSense"]
+		settings["aiService"] = "gemini" if self.aiServiceChoice.GetSelection() == 1 else "groq"
+		settings["groqApiKey"] = self.groqKeyEdit.GetValue().strip()
+		settings["groqModel"] = self.groqModelEdit.GetValue().strip() or GROQ_DEFAULT_MODEL
+		settings["geminiApiKey"] = self.geminiKeyEdit.GetValue().strip()
+		geminiModel = self.geminiModelEdit.GetValue().strip()
+		if not geminiModel or geminiModel in GEMINI_RETIRED_MODELS:
+			geminiModel = GEMINI_DEFAULT_MODEL
+		settings["geminiModel"] = geminiModel
+		try:
+			config.conf.save()
+		except Exception:
+			log.error("QuickSense could not save settings", exc_info=True)
 		translateGesture = list(TRANSLATE_GESTURES.values())[self.translateGestureChoice.GetSelection()]
 		settingsGesture = list(SETTINGS_GESTURES.values())[self.settingsGestureChoice.GetSelection()]
 		_updateShortcut(settings["translateGesture"], translateGesture, "translate")
@@ -214,6 +400,11 @@ class QuickSenseSettingsPanel(gui.settingsDialogs.SettingsPanel):
 		settings["copyTranslation"] = self.copyTranslation.GetValue()
 		settings["allowTranslationRequests"] = self.allowRequests.GetValue()
 		settings["allowSummarizationRequests"] = self.allowSummarizationRequests.GetValue()
+		settings["privacyAsked"] = True
+		try:
+			config.conf.save()
+		except Exception:
+			log.error("QuickSense could not save settings", exc_info=True)
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -273,6 +464,30 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if inputCore.manager._captureFunc == self._captureCommandLayerGesture:
 			inputCore.manager._captureFunc = None
 
+	def _ensurePrivacyChoice(self):
+		"""Ask once, the first time an online feature is used. Nothing is sent before the user answers."""
+		settings = config.conf["QuickSense"]
+		if settings["privacyAsked"]:
+			return
+		dialog = wx.MessageDialog(
+			gui.mainFrame,
+			"QuickSense sends text you choose to online services. Translations go to Google Translate. "
+			"Summaries and document questions go to Groq or Gemini, whichever you choose in settings. "
+			"Do you allow QuickSense to send text to these services? You can change this later in "
+			"QuickSense settings, on the Privacy tab.",
+			"QuickSense privacy",
+			wx.YES_NO | wx.NO_DEFAULT | wx.ICON_QUESTION,
+		)
+		gui.mainFrame.prePopup()
+		try:
+			allowed = dialog.ShowModal() == wx.ID_YES
+		finally:
+			dialog.Destroy()
+			gui.mainFrame.postPopup()
+		settings["allowTranslationRequests"] = allowed
+		settings["allowSummarizationRequests"] = allowed
+		settings["privacyAsked"] = True
+
 	def showSettingsDialog(self):
 		gui.mainFrame.popupSettingsDialog(gui.settingsDialogs.NVDASettingsDialog, QuickSenseSettingsPanel)
 
@@ -298,30 +513,53 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		try:
 			path = Path(filePath)
 			if path.suffix.lower() == ".txt":
+				if path.stat().st_size > MAX_DOCUMENT_FILE_BYTES:
+					raise DocumentError("This file is too large. QuickSense reads files up to 50 megabytes.")
 				text = path.read_text(encoding="utf-8-sig", errors="replace")
 			elif path.suffix.lower() == ".docx":
 				text = self._extractDocxText(path)
 			elif path.suffix.lower() == ".pdf":
-				from pypdf import PdfReader
-
-				text = "\n".join(page.extract_text() or "" for page in PdfReader(path).pages)
+				text = self._extractPdfText(path)
 			elif path.suffix.lower() == ".epub":
 				text = self._extractEpubText(path)
 			else:
 				raise ValueError("Unsupported document type")
 			if not text.strip():
-				raise ValueError("The document does not contain readable text")
-		except (OSError, ValueError, zipfile.BadZipFile):
-			wx.CallAfter(ui.message, "Could not read text from this document")
+				raise DocumentError("The document does not contain readable text")
+			if len(text) > MAX_DOCUMENT_CHARS:
+				text = text[:MAX_DOCUMENT_CHARS]
+		except DocumentError as error:
+			wx.CallAfter(ui.message, str(error))
 			return
 		except Exception:
 			wx.CallAfter(ui.message, "Could not read text from this document")
 			return
 		wx.CallAfter(self.showDocumentActionsDialog, filePath, text)
 
+	def _extractPdfText(self, path):
+		from pypdf import PdfReader
+
+		if os.path.getsize(path) > MAX_DOCUMENT_FILE_BYTES:
+			raise DocumentError("This file is too large. QuickSense reads files up to 50 megabytes.")
+		reader = PdfReader(path)
+		if reader.is_encrypted:
+			raise DocumentError("This PDF is password protected. QuickSense cannot read it.")
+		parts = []
+		total = 0
+		for page in reader.pages:
+			pageText = page.extract_text() or ""
+			parts.append(pageText)
+			total += len(pageText)
+			if total > MAX_DOCUMENT_CHARS:
+				break
+		text = "\n".join(parts)
+		if not text.strip():
+			raise DocumentError(SCANNED_PDF_MESSAGE)
+		return text
+
 	def _extractDocxText(self, path):
-		with zipfile.ZipFile(path) as document:
-			root = xml.etree.ElementTree.fromstring(document.read("word/document.xml"))
+		with openSafeZip(path) as document:
+			root = parseXmlSafely(readZipMember(document, "word/document.xml"))
 		namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 		return "\n".join(
 			"".join(node.text or "" for node in paragraph.iter(f"{namespace}t"))
@@ -329,12 +567,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 
 	def _extractEpubText(self, path):
-		with zipfile.ZipFile(path) as document:
+		with openSafeZip(path) as document:
 			textParts = []
-			for name in document.namelist():
-				if name.lower().endswith((".xhtml", ".html", ".htm")):
-					root = xml.etree.ElementTree.fromstring(document.read(name))
-					textParts.append("".join(root.itertext()))
+			total = 0
+			for name in epubReadingOrder(document):
+				part = htmlToText(readZipMember(document, name)).strip()
+				if part:
+					textParts.append(part)
+					total += len(part)
+				if total > MAX_DOCUMENT_CHARS:
+					break
 		return "\n\n".join(textParts)
 
 	def showDocumentActionsDialog(self, filePath, text):
@@ -394,16 +636,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 
 	def _startDocumentGroqRequest(self, text, instruction, question, title, resultLabel):
+		self._ensurePrivacyChoice()
 		if not config.conf["QuickSense"]["allowSummarizationRequests"]:
 			ui.message("Document AI requests are disabled in QuickSense privacy settings")
 			return
 		ui.message("Processing document")
-		prompt = f"Document:\n---\n{text}\n---"
-		if question:
-			prompt += f"\n\nQuestion: {question}"
 		threading.Thread(
 			target=self._requestGroqInBackground,
-			args=(prompt, instruction, title, resultLabel),
+			args=(text, instruction, title, resultLabel, question, True),
 			daemon=True,
 		).start()
 
@@ -563,6 +803,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not text:
 			ui.message("No text entered")
 			return
+		self._ensurePrivacyChoice()
 		if not config.conf["QuickSense"]["allowSummarizationRequests"]:
 			ui.message("Summarization requests are disabled in QuickSense privacy settings")
 			return
@@ -578,54 +819,116 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			"Summary:",
 		)
 
-	def _requestGroqInBackground(self, text, instruction, resultTitle, resultLabel):
-		try:
-			with open(GROQ_API_KEY_PATH, encoding="utf-8") as keyFile:
-				keyContents = keyFile.read()
-			apiKeyMatch = re.search(r"gsk_[A-Za-z0-9_-]+", keyContents)
-			if apiKeyMatch is None:
-				raise ValueError("The Groq API key file does not contain a Groq API key")
-			apiKey = apiKeyMatch.group(0)
+	def _callAiOnce(self, service, apiKey, model, text, instruction):
+		"""Send one request to Groq or Gemini and return the reply text."""
+		if service == "Gemini":
+			response = requests.post(
+				GEMINI_API_URL.format(model=model),
+				headers={"x-goog-api-key": apiKey, "Content-Type": "application/json"},
+				json={
+					"systemInstruction": {"parts": [{"text": instruction}]},
+					"contents": [{"role": "user", "parts": [{"text": text}]}],
+				},
+				timeout=90,
+			)
+			response.raise_for_status()
+			parts = response.json()["candidates"][0]["content"]["parts"]
+			result = "".join(part.get("text", "") for part in parts).strip()
+		else:
 			response = requests.post(
 				GROQ_API_URL,
-				headers={
-					"Authorization": f"Bearer {apiKey}",
-					"Content-Type": "application/json",
-				},
+				headers={"Authorization": f"Bearer {apiKey}", "Content-Type": "application/json"},
 				json={
-					"model": GROQ_MODEL,
+					"model": model,
 					"messages": [
-						{
-							"role": "system",
-							"content": instruction,
-						},
+						{"role": "system", "content": instruction},
 						{"role": "user", "content": text},
 					],
 				},
-				timeout=30,
+				timeout=90,
 			)
 			response.raise_for_status()
 			result = response.json()["choices"][0]["message"]["content"].strip()
-			if not result:
-				raise ValueError("The Groq response did not contain text")
-		except OSError:
-			wx.CallAfter(ui.message, "Could not read the Groq API key file")
-			return
+		if not result:
+			raise ValueError("The response did not contain text")
+		return result
+
+	def _requestGroqInBackground(self, text, instruction, resultTitle, resultLabel, question="", isDocument=False):
+		settings = config.conf["QuickSense"]
+		service = "Gemini" if settings["aiService"] == "gemini" else "Groq"
+		try:
+			if service == "Gemini":
+				apiKey = settings["geminiApiKey"].strip()
+				model = settings["geminiModel"].strip() or GEMINI_DEFAULT_MODEL
+				if model in GEMINI_RETIRED_MODELS:
+					model = GEMINI_DEFAULT_MODEL
+			else:
+				apiKey = settings["groqApiKey"].strip()
+				model = settings["groqModel"].strip() or GROQ_DEFAULT_MODEL
+			if not apiKey:
+				wx.CallAfter(
+					ui.message,
+					f"No {service} key is set. Open QuickSense settings, go to the Models and API tab, "
+					"and enter your key.",
+				)
+				return
+
+			def wrap(body):
+				if not isDocument:
+					return body
+				prompt = f"Document:\n---\n{body}\n---"
+				if question:
+					prompt += f"\n\nQuestion: {question}"
+				return prompt
+
+			if len(text) <= AI_CHUNK_SIZE:
+				result = self._callAiOnce(service, apiKey, model, wrap(text), instruction)
+			else:
+				# Long text: condense each part, then answer from the combined notes.
+				focus = f"the question: {question}" if question else "a clear summary"
+				partInstruction = (
+					"You are given one part of a longer text. Condense it into short notes that keep every "
+					f"important fact, name and number, and everything useful for {focus}. "
+					"Use the same language as the text. Reply with the notes only."
+				)
+				notes = splitTextIntoChunks(text, AI_CHUNK_SIZE)
+				rounds = 0
+				while True:
+					parts = notes
+					total = len(parts)
+					condensed = []
+					for index, part in enumerate(parts, 1):
+						wx.CallAfter(ui.message, f"Processing part {index} of {total}")
+						condensed.append(self._callAiOnce(service, apiKey, model, part, partInstruction))
+					combined = "\n\n".join(condensed)
+					rounds += 1
+					if len(combined) <= AI_CHUNK_SIZE or rounds >= 3:
+						break
+					notes = splitTextIntoChunks(combined, AI_CHUNK_SIZE)
+				wx.CallAfter(ui.message, "Writing the final answer")
+				finalText = combined[:AI_CHUNK_SIZE * 2]
+				if isDocument:
+					finalText = f"Notes from the document:\n---\n{finalText}\n---"
+					if question:
+						finalText += f"\n\nQuestion: {question}"
+				result = self._callAiOnce(service, apiKey, model, finalText, instruction)
 		except requests.exceptions.HTTPError as error:
 			statusCode = error.response.status_code if error.response is not None else None
-			if statusCode == 401:
-				message = "Groq rejected the API key"
+			if statusCode == 404:
+				message = f"{service} could not find this model. Check the model name in the Models and API tab."
+			elif statusCode in (400, 401, 403):
+				message = f"{service} rejected the request. Check the API key and model name in settings."
 			elif statusCode == 429:
-				message = "Groq is temporarily limiting requests. Wait a little and try again."
+				message = f"{service} is temporarily limiting requests. Wait a little and try again."
 			else:
-				message = f"Groq returned an HTTP error ({statusCode})."
+				message = f"{service} returned an HTTP error ({statusCode})."
 			wx.CallAfter(ui.message, message)
 			return
 		except requests.exceptions.RequestException:
-			wx.CallAfter(ui.message, "Could not connect to Groq. Check your connection and try again.")
+			wx.CallAfter(ui.message, f"Could not connect to {service}. Check your connection and try again.")
 			return
 		except (AttributeError, KeyError, IndexError, TypeError, ValueError):
-			wx.CallAfter(ui.message, "Groq returned an unexpected response. Please try again.")
+			wx.CallAfter(ui.message, f"{service} returned an unexpected response. Please try again.")
 			return
 		wx.CallAfter(self.showTextResultDialog, resultTitle, resultLabel, result)
 
@@ -659,11 +962,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			"translationTextScope": "string(default='story')",
 			"speakTranslation": "boolean(default=True)",
 			"copyTranslation": "boolean(default=True)",
-			"allowTranslationRequests": "boolean(default=True)",
-			"allowSummarizationRequests": "boolean(default=True)",
+			"allowTranslationRequests": "boolean(default=False)",
+			"allowSummarizationRequests": "boolean(default=False)",
+			"privacyAsked": "boolean(default=False)",
+			"aiService": "string(default='groq')",
+			"groqApiKey": "string(default='')",
+			"groqModel": f"string(default='{GROQ_DEFAULT_MODEL}')",
+			"geminiApiKey": "string(default='')",
+			"geminiModel": f"string(default='{GEMINI_DEFAULT_MODEL}')",
 			"translateGesture": "string(default='kb:NVDA+shift+t')",
 			"settingsGesture": "string(default='kb:NVDA+shift+q')",
 		}
+		try:
+			if config.conf["QuickSense"]["geminiModel"].strip() in GEMINI_RETIRED_MODELS | {""}:
+				config.conf["QuickSense"]["geminiModel"] = GEMINI_DEFAULT_MODEL
+		except Exception:
+			log.error("QuickSense could not update the Gemini model", exc_info=True)
 		categories = gui.settingsDialogs.NVDASettingsDialog.categoryClasses
 		if QuickSenseSettingsPanel not in categories:
 			# Keep NVDA's Advanced category last while placing QuickSense before it.
@@ -681,6 +995,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		super().terminate()
 
 	def translateLine(self):
+		self._ensurePrivacyChoice()
 		if not config.conf["QuickSense"]["allowTranslationRequests"]:
 			ui.message("Translation requests are disabled in QuickSense privacy settings")
 			return
@@ -715,21 +1030,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _translateInBackground(self, text):
 		try:
-			response = requests.get(
-				"https://translate.googleapis.com/translate_a/single",
-				params={
-					"client": "gtx",
-					"sl": config.conf["QuickSense"]["sourceLanguage"],
-					"tl": config.conf["QuickSense"]["targetLanguage"],
-					"dt": "t",
-					"q": text,
-				},
-				headers={"User-Agent": "Mozilla/5.0"},
-				timeout=15,
-			)
-			response.raise_for_status()
-			translationData = response.json()
-			translatedText = "".join(segment[0] for segment in translationData[0] if segment and segment[0])
+			translatedParts = []
+			for chunk in splitTextIntoChunks(text):
+				response = requests.post(
+					"https://translate.googleapis.com/translate_a/single",
+					data={
+						"client": "gtx",
+						"sl": config.conf["QuickSense"]["sourceLanguage"],
+						"tl": config.conf["QuickSense"]["targetLanguage"],
+						"dt": "t",
+						"q": chunk,
+					},
+					headers={"User-Agent": "Mozilla/5.0"},
+					timeout=15,
+				)
+				response.raise_for_status()
+				translationData = response.json()
+				translatedParts.append(
+					"".join(segment[0] for segment in translationData[0] if segment and segment[0])
+				)
+			translatedText = "".join(translatedParts)
 			if not translatedText:
 				raise ValueError("The translation response did not contain translated text")
 		except requests.exceptions.HTTPError as error:
