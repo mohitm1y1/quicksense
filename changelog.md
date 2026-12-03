@@ -1,3 +1,14 @@
+# QuickSense 1.0.1
+
+- You can now enter your own Gemini or Groq API key in QuickSense settings, on the new Models and API tab. Choose the AI service first, then only that service's key and model boxes are shown.
+- Online features are off until you answer a one-time privacy question.
+- Long translations and long documents are split into parts so they no longer fail. Progress is spoken, for example "Processing part 3 of 10".
+- The default Gemini model is updated, because Google retired the old one.
+- AI settings are saved right away.
+- EPUB books are read in the correct chapter order.
+- Scanned PDFs now give a clear message.
+- Safer reading of DOCX and EPUB files, with size limits.
+
 # QuickSense 1.0.0
 
 - First stable release of QuickSense.
