@@ -9,7 +9,7 @@ QuickSense translates text from the current line, selected text, or whole review
 - Save source and target languages across NVDA restarts in QuickSense settings.
 - Choose whether translated text is spoken, copied to the clipboard, or both.
 - Choose whether to translate the current line, selected text, or the whole review text.
-- Summarize entered text with Groq AI from the QuickSense command layer.
+- Summarize entered text with Groq or Gemini AI from the QuickSense command layer. Enter your own Gemini or Groq API key in the Models and API tab.
 - Use Document Assistant to ask questions about, summarize, or convert TXT, DOCX, PDF, and EPUB files.
 - Change the translate shortcut and command-layer shortcut in the QuickSense Keyboard Shortcuts tab.
 - Read the translation data notice and disable translation requests in the QuickSense Privacy tab.
@@ -31,7 +31,7 @@ The source defaults to automatic detection and the target defaults to English. T
 
 ## Privacy and requirements
 
-Translation, summarization, and document questions require an internet connection. The chosen text is sent to Google Translate for translation; text entered for a summary or read from a document is sent to Groq for the requested AI task. Document conversion happens locally. The Privacy tab in QuickSense settings lets you disable either service. Do not send text that you are not comfortable sharing with those services.
+Translation, summarization, and document questions require an internet connection. The chosen text is sent to Google Translate for translation; text entered for a summary or read from a document is sent to Groq or Gemini, whichever you choose, using your own API key, for the requested AI task. Document conversion happens locally. The Privacy tab in QuickSense settings lets you disable either service. Do not send text that you are not comfortable sharing with those services.
 
 QuickSense supports NVDA 2025.1 and later. The add-on is licensed under GPL v2; see [COPYING.txt](COPYING.txt).
 
