@@ -21,13 +21,13 @@ addon_info = AddonInfo(
 	# Add-on description
 	# Translators: Long description to be shown for this add-on on add-on information from add-on store
 	addon_description=_("""
-QuickSense is an NVDA add-on for translating text, summarizing text with Groq AI, and working with documents.
+QuickSense is an NVDA add-on for translating text, summarizing text with Groq or Gemini AI, and working with documents.
 
 Features:
 - Translate the current line, selected text, or whole review text with Google Translate.
 - Choose source and target languages in NVDA Settings under QuickSense.
 - Open the QuickSense command layer with NVDA+Shift+Q.
-	- Press T to translate, S to summarize text with Groq, or D for Document Assistant.
+	- Press T to translate, S to summarize text with Groq or Gemini, or D for Document Assistant.
 - Use Document Assistant with TXT, DOCX, PDF, and EPUB files to ask questions, summarize content, or convert documents locally.
 - Choose whether translations are spoken, copied to the clipboard, or both.
 - Manage online translation and AI requests in the QuickSense Privacy settings.
@@ -35,15 +35,20 @@ Features:
 QuickSense helps blind users translate, understand, and work with text without leaving their current application.
 """),
 	# version
-	addon_version="1.0.0",
+	addon_version="1.0.1",
 	# Brief changelog for this version
 	# Translators: what's new content for the add-on version to be shown in the add-on store
 	addon_changelog=_("""
-Version 1.0.0
+Version 1.0.1
 
-- First stable release of QuickSense.
-- Added the command layer, AI summaries, and Document Assistant support for TXT, DOCX, PDF, and EPUB files.
-- Fixed QuickSense loading in NVDA when PDF support is installed.
+- Each user now enters their own Gemini or Groq API key in QuickSense settings, on the new Models and API tab. Choose the AI service first, then only that service's key and model boxes are shown.
+- Online features are off until you answer a one-time privacy question.
+- Long translations and long documents are split into parts so they no longer fail. Progress is spoken.
+- The default Gemini model is updated, because Google retired the old one.
+- AI settings are saved right away.
+- EPUB books are read in the correct chapter order.
+- Scanned PDFs now give a clear message.
+- Safer reading of DOCX and EPUB files, with size limits.
 """),
 	# Author(s)
 	addon_author="Mohit",
